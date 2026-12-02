@@ -33,6 +33,10 @@ import {
   HelperText,
   HelperTextItem,
   MenuToggle,
+  Modal,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
   NumberInput,
   PageSection,
   Select,
@@ -48,7 +52,7 @@ import {
 } from '@patternfly/react-core';
 import { Table, Thead, Tr, Th, Tbody, Td } from '@patternfly/react-table';
 import { NetworkIcon, ExclamationCircleIcon, TrashIcon } from '@patternfly/react-icons';
-import React, { FC, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { FC, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
   NodeNetworkStateModel,
@@ -71,16 +75,22 @@ import {
   buildOvnCudn,
   bridgeUplinkMtu,
   discoverLinuxBridges,
-  MTU_JUMBO,
   MTU_MAX,
   MTU_MIN,
   mtuProblem,
+  namespaceProblem,
   suggestMtu,
   discoverOvnLocalnets,
+  forbiddenWatches,
   getK8sErrorMessage,
   isForbiddenError,
   isMissingCrdError,
+  isValidVlanId,
+  jumboSupport,
   listVlanInventory,
+  networkNameProblem,
+  nodesWithoutVlanTrunk,
+  parseVlanId,
   suggestNetworkName,
 } from '../utils/network-vlan';
 import { toYaml } from '../utils/yaml';
@@ -137,7 +147,7 @@ const NetworkVlanPage: FC = () => {
     namespaced: false,
   });
 
-  const [nsList, nsLoaded] = useK8sWatchResource<K8sResourceCommon[]>({
+  const [nsList, nsLoaded, nsError] = useK8sWatchResource<K8sResourceCommon[]>({
     groupVersionKind: {
       group: '',
       version: NamespaceModel.apiVersion,
@@ -171,9 +181,13 @@ const NetworkVlanPage: FC = () => {
   const [networkType, setNetworkType] = useState<VlanNetworkType>('linux-bridge');
   const [selectedBridge, setSelectedBridge] = useState('');
   const [selectedLocalnet, setSelectedLocalnet] = useState('');
-  const [vlanId, setVlanId] = useState<number | undefined>(undefined);
+  /** VLAN ID as typed: empty means no VLAN (untagged) on a Linux bridge. */
+  const [vlanText, setVlanText] = useState('');
+  const vlanId = parseVlanId(vlanText);
   const [targetNamespace, setTargetNamespace] = useState('');
   const [networkName, setNetworkName] = useState('');
+  /** True once the user typed a name; clearing the field hands it back to the suggestion. */
+  const nameTouched = useRef(false);
   const [macspoofchk, setMacspoofchk] = useState(false);
   /** undefined: use the MTU suggested for the selected bridge/localnet. */
   const [mtuOverride, setMtuOverride] = useState<number | undefined>(undefined);
@@ -190,9 +204,12 @@ const NetworkVlanPage: FC = () => {
   const [createSuccess, setCreateSuccess] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  /** The network the delete confirmation is open for. */
+  const [deleteTarget, setDeleteTarget] = useState<VlanInventoryItem | null>(null);
 
   /* ---- Auto-suggest network name ---- */
   useEffect(() => {
+    if (nameTouched.current) return;
     const source = networkType === 'linux-bridge' ? selectedBridge : selectedLocalnet;
     const suggested = suggestNetworkName(networkType, source, vlanId);
     setNetworkName(suggested);
@@ -211,11 +228,21 @@ const NetworkVlanPage: FC = () => {
   const mtuIssue = mtuProblem(mtu, uplinkMtu.limit);
   useEffect(() => setMtuOverride(undefined), [mtuBridge, networkType]);
 
+  /* ---- VLAN on a Linux bridge: warn where the uplink does not trunk it ---- */
+  const untrunked = useMemo(
+    () => (networkType === 'linux-bridge' && selectedBridge && isValidVlanId(vlanId)
+      ? nodesWithoutVlanTrunk(nns, selectedBridge, vlanId as number)
+      : { nodes: [], filtering: [], doubleTagged: [] }),
+    [networkType, selectedBridge, vlanId, nns],
+  );
+  // Leaving the VLAN ID empty only helps on a bridge without VLAN filtering.
+  const untrunkedPlain = untrunked.nodes.filter((n) => !untrunked.filtering.includes(n));
+
   /* ---- Reset form fields when switching network type ---- */
   useEffect(() => {
     setSelectedBridge('');
     setSelectedLocalnet('');
-    setVlanId(undefined);
+    setVlanText('');
     setTargetNamespace('');
     setCreateError(null);
     setCreateSuccess(null);
@@ -240,11 +267,12 @@ const NetworkVlanPage: FC = () => {
           bridgeName: selectedBridge,
           macspoofchk,
           mtu,
+          vlanId,
         });
         dashboardLogger.info(
           LOG_ACTION,
           'Creating NAD',
-          `name=${nad.metadata.name} ns=${nad.metadata.namespace} bridge=${selectedBridge}`,
+          `name=${nad.metadata.name} ns=${nad.metadata.namespace} bridge=${selectedBridge} vlan=${vlanId ?? 'none'}`,
         );
         await k8sCreate({
           model: NetworkAttachmentDefinitionModel,
@@ -324,10 +352,11 @@ const NetworkVlanPage: FC = () => {
           });
         }
         dashboardLogger.info(LOG_ACTION, 'Delete succeeded', item.name);
+        setDeleteTarget(null);
       } catch (err) {
         const msg = getK8sErrorMessage(err);
         dashboardLogger.error(LOG_ACTION, 'Delete failed', msg);
-        setDeleteError(`${item.name}: ${msg}`);
+        setDeleteError(msg);
       } finally {
         setDeleting(null);
       }
@@ -339,26 +368,31 @@ const NetworkVlanPage: FC = () => {
   const handleCreateAnother = useCallback(() => {
     setCreateSuccess(null);
     setCreateError(null);
+    nameTouched.current = false;
     setNetworkName(suggestNetworkName(networkType, '', undefined));
     setTargetNamespace('');
-    setVlanId(undefined);
+    setVlanText('');
     setSelectedBridge('');
     setSelectedLocalnet('');
   }, [networkType]);
 
   /* ---- Validation ---- */
+  const nameIssue = networkNameProblem(networkName.trim());
+  const namespaceIssue = targetNamespace ? namespaceProblem(targetNamespace) : undefined;
   const canCreate = useMemo(() => {
-    if (!networkName.trim()) return false;
-    if (!targetNamespace) return false;
+    if (nameIssue) return false;
+    if (!targetNamespace || namespaceIssue) return false;
     if (networkType === 'linux-bridge') {
       if (!selectedBridge) return false;
+      // Optional for a Linux bridge: empty uses the bridge's untagged traffic.
+      if (vlanId !== undefined && !isValidVlanId(vlanId)) return false;
     } else {
       if (!selectedLocalnet) return false;
-      if (!vlanId || vlanId < 1 || vlanId > 4094) return false;
+      if (!isValidVlanId(vlanId)) return false;
     }
     if (mtuIssue) return false;
     return true;
-  }, [networkType, networkName, targetNamespace, selectedBridge, selectedLocalnet, vlanId, mtuIssue]);
+  }, [networkType, nameIssue, namespaceIssue, targetNamespace, selectedBridge, selectedLocalnet, vlanId, mtuIssue]);
 
   /* ---- Preview ---- */
   const previewContent = useMemo(() => {
@@ -370,6 +404,7 @@ const NetworkVlanPage: FC = () => {
         bridgeName: selectedBridge,
         macspoofchk,
         mtu,
+        vlanId,
       });
       return toYaml({
         apiVersion: nad.apiVersion,
@@ -400,7 +435,9 @@ const NetworkVlanPage: FC = () => {
   /* ---- Loading ---- */
   const nmstateMissing = useNmstateMissing();
   const ready = (nnsLoaded || Boolean(nnsError) || nmstateMissing) && (nadsLoaded || Boolean(nadError)) &&
-    (cudnsLoaded || Boolean(cudnError)) && (nsLoaded);
+    (cudnsLoaded || Boolean(cudnError)) && (nsLoaded || Boolean(nsError));
+  // Users without cluster-wide list rights get a 403 here: say so and show the rest.
+  const forbiddenLists = forbiddenWatches({ namespaces: nsError, NetworkAttachmentDefinitions: nadError });
 
   if (!ready) {
     return (
@@ -483,10 +520,32 @@ const NetworkVlanPage: FC = () => {
             </StackItem>
           )}
 
-          {nadError && (
+          {forbiddenLists.length > 0 && (
+            <StackItem>
+              <Alert
+                variant="warning"
+                title={t('You need permission to list namespaces and NetworkAttachmentDefinitions across the cluster to see everything on this page.')}
+                isInline
+              >
+                {t('Not allowed to list: {{resources}}.', { resources: forbiddenLists.join(', ') })}{' '}
+                {nadError && isForbiddenError(nadError) && t('Existing Linux bridge networks are not shown.')}{' '}
+                {nsError && isForbiddenError(nsError) && t('Type the target namespace instead of picking it.')}
+              </Alert>
+            </StackItem>
+          )}
+
+          {nadError && !isForbiddenError(nadError) && (
             <StackItem>
               <Alert variant="warning" title={t('Could not list NetworkAttachmentDefinitions')} isInline>
                 {getK8sErrorMessage(nadError)}
+              </Alert>
+            </StackItem>
+          )}
+
+          {nsError && !isForbiddenError(nsError) && (
+            <StackItem>
+              <Alert variant="warning" title={t('Could not list namespaces')} isInline>
+                {t('Type the target namespace instead of picking it.')} {getK8sErrorMessage(nsError)}
               </Alert>
             </StackItem>
           )}
@@ -518,13 +577,6 @@ const NetworkVlanPage: FC = () => {
                   </EmptyState>
                 ) : (
                   <Stack hasGutter>
-                    {deleteError && (
-                      <StackItem>
-                        <Alert variant="danger" title={t('Failed to delete')} isInline>
-                          {deleteError}
-                        </Alert>
-                      </StackItem>
-                    )}
                     <StackItem>
                       <div className="netvlan-table-wrap">
                         <Table aria-label={t('Existing VLAN Networks')} variant="compact">
@@ -558,7 +610,10 @@ const NetworkVlanPage: FC = () => {
                                   <Button
                                     variant="plain"
                                     aria-label={t('Delete {{name}}', { name: item.name })}
-                                    onClick={() => handleDelete(item)}
+                                    onClick={() => {
+                                      setDeleteError(null);
+                                      setDeleteTarget(item);
+                                    }}
                                     isDisabled={deleting === item.name}
                                     isLoading={deleting === item.name}
                                     icon={<TrashIcon />}
@@ -719,29 +774,70 @@ const NetworkVlanPage: FC = () => {
                             </HelperText>
                           </FormHelperText>
                         </FormGroup>
+                      </>
+                    )}
 
-                        <FormGroup label={t('VLAN ID')} fieldId="netvlan-vlanid" isRequired>
-                          <NumberInput
-                            id="netvlan-vlanid"
-                            value={vlanId ?? 0}
-                            min={1}
-                            max={4094}
-                            onChange={(e) => {
-                              const val = parseInt((e.target as HTMLInputElement).value, 10);
-                              setVlanId(isNaN(val) ? undefined : val);
-                            }}
-                            onMinus={() => setVlanId(Math.max(1, (vlanId || 1) - 1))}
-                            onPlus={() => setVlanId(Math.min(4094, (vlanId || 0) + 1))}
-                            widthChars={6}
-                          />
-                          <FormHelperText>
-                            <HelperText>
-                              <HelperTextItem>{t('VLAN ID (1–4094).')}</HelperTextItem>
-                            </HelperText>
-                          </FormHelperText>
-                        </FormGroup>
+                    {/* VLAN ID (required for localnet, optional for a Linux bridge) */}
+                    <FormGroup
+                      label={networkType === 'linux-bridge' ? t('VLAN ID (optional)') : t('VLAN ID')}
+                      fieldId="netvlan-vlanid"
+                      isRequired={networkType === 'ovn-localnet'}
+                    >
+                      {/* A text field, not NumberInput: NumberInput turns an empty field into 0 on blur. */}
+                      <TextInput
+                        id="netvlan-vlanid"
+                        value={vlanText}
+                        inputMode="numeric"
+                        onChange={(_e, value) => setVlanText(value)}
+                        validated={vlanId !== undefined && !isValidVlanId(vlanId) ? 'error' : 'default'}
+                        style={{ maxWidth: '10ch' }}
+                      />
+                      <FormHelperText>
+                        <HelperText>
+                          {vlanId !== undefined && !isValidVlanId(vlanId) ? (
+                            <HelperTextItem variant="error">{t('VLAN ID must be a whole number from 1 to 4094.')}</HelperTextItem>
+                          ) : networkType === 'linux-bridge' ? (
+                            <>
+                              {untrunked.doubleTagged.length > 0 && (
+                                <HelperTextItem variant="warning">
+                                  {t('On {{nodes}}, the uplink of {{bridge}} is a VLAN interface, which adds its own VLAN tag: frames on VLAN {{vlan}} would leave the node double-tagged. Leave the VLAN ID empty for this bridge: pods and VMs then use the VLAN of its uplink.', {
+                                    nodes: untrunked.doubleTagged.join(', '),
+                                    bridge: selectedBridge,
+                                    vlan: String(vlanId),
+                                  })}
+                                </HelperTextItem>
+                              )}
+                              {untrunkedPlain.length > 0 && (
+                                <HelperTextItem variant="warning">
+                                  {t('On {{nodes}}, the uplink of {{bridge}} has no NMState trunk tag for VLAN {{vlan}}. Without VLAN filtering on the bridge, pods and VMs on this network land untagged on its native network, not on VLAN {{vlan}}. Allow the VLAN in the uplink\'s trunk tags, or leave the VLAN ID empty if the bridge is already on one VLAN.', {
+                                    nodes: untrunkedPlain.join(', '),
+                                    bridge: selectedBridge,
+                                    vlan: String(vlanId),
+                                  })}
+                                </HelperTextItem>
+                              )}
+                              {untrunked.filtering.length > 0 && (
+                                <HelperTextItem variant="warning">
+                                  {t('On {{nodes}}, {{bridge}} filters VLANs, but its uplink does not allow VLAN {{vlan}} (no trunk tag, and not its access VLAN), so pods and VMs on this network cannot reach VLAN {{vlan}} outside the node. Allow the VLAN in the uplink\'s trunk tags.', {
+                                    nodes: untrunked.filtering.join(', '),
+                                    bridge: selectedBridge,
+                                    vlan: String(vlanId),
+                                  })}
+                                </HelperTextItem>
+                              )}
+                              <HelperTextItem>
+                                {t('Puts pods and VMs on this VLAN (1–4094). Set it when the bridge carries several VLANs: the bridge needs VLAN filtering, with this VLAN allowed on its uplink port (NMState trunk tags). Leave empty when the bridge is already on one VLAN (for example, its uplink is a VLAN interface): traffic then stays untagged on the bridge.')}
+                              </HelperTextItem>
+                            </>
+                          ) : (
+                            <HelperTextItem>{t('VLAN ID (1–4094).')}</HelperTextItem>
+                          )}
+                        </HelperText>
+                      </FormHelperText>
+                    </FormGroup>
 
-
+                    {networkType === 'ovn-localnet' && (
+                      <>
                         <FormGroup label={t('Subnet CIDR (optional)')} fieldId="netvlan-subnet-cidr">
                           <TextInput
                             id="netvlan-subnet-cidr"
@@ -789,15 +885,23 @@ const NetworkVlanPage: FC = () => {
                           <HelperText>
                             {mtuIssue ? (
                               <HelperTextItem variant="error">{t(mtuIssue.key, mtuIssue.values)}</HelperTextItem>
-                            ) : uplinkMtu.limit === undefined ? (
+                            ) : jumboSupport(uplinkMtu.limit) === 'unknown' ? (
                               <HelperTextItem>
                                 {t('The uplink MTU of {{bridge}} is unknown, so 1500 is suggested.', { bridge: mtuBridge })}
                               </HelperTextItem>
-                            ) : uplinkMtu.limit >= MTU_JUMBO ? (
+                            ) : jumboSupport(uplinkMtu.limit) === 'full' ? (
                               <HelperTextItem>
                                 {t('The uplink of {{bridge}} runs at MTU {{limit}} on every node, so jumbo frames (9000) are suggested.', {
                                   bridge: mtuBridge,
                                   limit: String(uplinkMtu.limit),
+                                })}
+                              </HelperTextItem>
+                            ) : jumboSupport(uplinkMtu.limit) === 'partial' ? (
+                              <HelperTextItem>
+                                {t('Jumbo frames up to MTU {{limit}}: the uplink of {{bridge}} runs below 9000 on {{nodes}}, so {{limit}} is suggested.', {
+                                  bridge: mtuBridge,
+                                  limit: String(uplinkMtu.limit),
+                                  nodes: uplinkMtu.lowNodes.join(', '),
                                 })}
                               </HelperTextItem>
                             ) : (
@@ -820,47 +924,72 @@ const NetworkVlanPage: FC = () => {
 
                     {/* Common fields */}
                     <FormGroup label={t('Target Namespace')} fieldId="netvlan-namespace" isRequired>
-                      <Select
-                        id="netvlan-namespace"
-                        isOpen={nsSelectOpen}
-                        onOpenChange={setNsSelectOpen}
-                        onSelect={(_e, value) => {
-                          setTargetNamespace(value as string);
-                          setNsSelectOpen(false);
-                        }}
-                        selected={targetNamespace}
-                        toggle={(toggleRef) => (
-                          <MenuToggle
-                            ref={toggleRef}
-                            onClick={() => setNsSelectOpen(!nsSelectOpen)}
-                            isExpanded={nsSelectOpen}
-                            style={{ width: '100%' }}
-                          >
-                            {targetNamespace || t('Select a namespace')}
-                          </MenuToggle>
-                        )}
-                      >
-                        <SelectList>
-                          {namespaces.map((ns) => (
-                            <SelectOption key={ns} value={ns}>
-                              {ns}
-                            </SelectOption>
-                          ))}
-                        </SelectList>
-                      </Select>
+                      {nsError ? (
+                        <TextInput
+                          id="netvlan-namespace"
+                          value={targetNamespace}
+                          onChange={(_e, value) => setTargetNamespace(value.trim())}
+                          placeholder={t('Namespace name')}
+                          validated={namespaceIssue ? 'error' : 'default'}
+                        />
+                      ) : (
+                        <Select
+                          id="netvlan-namespace"
+                          isOpen={nsSelectOpen}
+                          onOpenChange={setNsSelectOpen}
+                          onSelect={(_e, value) => {
+                            setTargetNamespace(value as string);
+                            setNsSelectOpen(false);
+                          }}
+                          selected={targetNamespace}
+                          toggle={(toggleRef) => (
+                            <MenuToggle
+                              ref={toggleRef}
+                              onClick={() => setNsSelectOpen(!nsSelectOpen)}
+                              isExpanded={nsSelectOpen}
+                              style={{ width: '100%' }}
+                            >
+                              {targetNamespace || t('Select a namespace')}
+                            </MenuToggle>
+                          )}
+                        >
+                          <SelectList>
+                            {namespaces.map((ns) => (
+                              <SelectOption key={ns} value={ns}>
+                                {ns}
+                              </SelectOption>
+                            ))}
+                          </SelectList>
+                        </Select>
+                      )}
+                      {namespaceIssue && (
+                        <FormHelperText>
+                          <HelperText>
+                            <HelperTextItem variant="error">{t(namespaceIssue.key)}</HelperTextItem>
+                          </HelperText>
+                        </FormHelperText>
+                      )}
                     </FormGroup>
 
                     <FormGroup label={t('Network Name')} fieldId="netvlan-name" isRequired>
                       <TextInput
                         id="netvlan-name"
                         value={networkName}
-                        onChange={(_e, value) => setNetworkName(value)}
+                        onChange={(_e, value) => {
+                          nameTouched.current = value !== '';
+                          setNetworkName(value);
+                        }}
+                        validated={nameIssue ? 'error' : 'default'}
                       />
                       <FormHelperText>
                         <HelperText>
-                          <HelperTextItem>
-                            {t('Auto-suggested from bridge/localnet and VLAN ID. Editable.')}
-                          </HelperTextItem>
+                          {nameIssue ? (
+                            <HelperTextItem variant="error">{t(nameIssue.key)}</HelperTextItem>
+                          ) : (
+                            <HelperTextItem>
+                              {t('Auto-suggested from bridge/localnet and VLAN ID. Editable.')}
+                            </HelperTextItem>
+                          )}
                         </HelperText>
                       </FormHelperText>
                     </FormGroup>
@@ -899,14 +1028,14 @@ const NetworkVlanPage: FC = () => {
                               : selectedLocalnet) || '—'}
                           </DescriptionListDescription>
                         </DescriptionListGroup>
-                        {networkType === 'ovn-localnet' && (
-                          <DescriptionListGroup>
-                            <DescriptionListTerm>{t('VLAN ID')}</DescriptionListTerm>
-                            <DescriptionListDescription>
-                              {vlanId !== undefined ? String(vlanId) : '—'}
-                            </DescriptionListDescription>
-                          </DescriptionListGroup>
-                        )}
+                        <DescriptionListGroup>
+                          <DescriptionListTerm>{t('VLAN ID')}</DescriptionListTerm>
+                          <DescriptionListDescription>
+                            {vlanText.trim()
+                              ? vlanText.trim()
+                              : networkType === 'linux-bridge' ? t('None (untagged)') : '—'}
+                          </DescriptionListDescription>
+                        </DescriptionListGroup>
                         <DescriptionListGroup>
                           <DescriptionListTerm>{t('Target Namespace')}</DescriptionListTerm>
                           <DescriptionListDescription>
@@ -1000,6 +1129,54 @@ const NetworkVlanPage: FC = () => {
           )}
         </Stack>
       </PageSection>
+
+      <Modal
+        isOpen={Boolean(deleteTarget)}
+        onClose={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
+        variant="small"
+        aria-labelledby="netvlan-delete-title"
+      >
+        <ModalHeader title={t('Delete VLAN network')} labelId="netvlan-delete-title" titleIconVariant="warning" />
+        <ModalBody>
+          {deleteTarget && (
+            <Stack hasGutter>
+              <StackItem>
+                {deleteTarget.type === 'nad'
+                  ? t('Delete NetworkAttachmentDefinition {{name}} in {{namespace}}? Pods and VMs can no longer attach to this network. This cannot be undone.', {
+                      name: deleteTarget.name,
+                      namespace: deleteTarget.namespace,
+                    })
+                  : t('Delete ClusterUserDefinedNetwork {{name}} ({{namespace}})? OVN-Kubernetes removes its NetworkAttachmentDefinitions, and pods and VMs can no longer attach to this network. This cannot be undone.', {
+                      name: deleteTarget.name,
+                      namespace: deleteTarget.namespace,
+                    })}
+              </StackItem>
+              {deleteError && (
+                <StackItem>
+                  <Alert variant="danger" title={t('Failed to delete')} isInline>
+                    {deleteError}
+                  </Alert>
+                </StackItem>
+              )}
+            </Stack>
+          )}
+        </ModalBody>
+        <ModalFooter>
+          <Button
+            variant="danger"
+            onClick={() => deleteTarget && handleDelete(deleteTarget)}
+            isDisabled={Boolean(deleting)}
+            isLoading={Boolean(deleting)}
+          >
+            {t('Delete')}
+          </Button>
+          <Button variant="link" onClick={() => setDeleteTarget(null)} isDisabled={Boolean(deleting)}>
+            {t('Cancel')}
+          </Button>
+        </ModalFooter>
+      </Modal>
     </>
   );
 };

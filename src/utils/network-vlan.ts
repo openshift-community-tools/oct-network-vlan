@@ -12,7 +12,7 @@ export type NmstateInterfaceStatus = {
   mtu?: number;
   controller?: string;
   bridge?: {
-    port?: Array<{ name?: string } | string>;
+    port?: Array<{ name?: string; vlan?: BridgePortVlan } | string>;
   };
   vlan?: {
     'base-iface'?: string;
@@ -21,6 +21,15 @@ export type NmstateInterfaceStatus = {
   ethernet?: {
     speed?: number;
   };
+};
+
+/** NMState VLAN settings of a Linux bridge port (VLAN filtering). */
+export type BridgePortVlan = {
+  mode?: string;
+  'trunk-tags'?: Array<{ id?: number; 'id-range'?: { min?: number; max?: number } }>;
+  /** Native VLAN of a trunk port when enable-native is true. */
+  tag?: number;
+  'enable-native'?: boolean;
 };
 
 export type NodeNetworkStateKind = {
@@ -171,6 +180,12 @@ export type NamespaceKind = {
 };
 
 const MANAGED_BY_LABEL = 'oct-network-vlan';
+
+/** Labels on every NAD and CUDN this tool creates (inventory uses managed-by). */
+export const OWNED_LABELS: Record<string, string> = {
+  'app.kubernetes.io/managed-by': MANAGED_BY_LABEL,
+  'communitytools.io/extension': 'oct-network-vlan',
+};
 
 /**
  * Discover linux-bridge type interfaces from NodeNetworkState resources.
@@ -340,6 +355,107 @@ export function mtuProblem(
   return undefined;
 }
 
+/** The uplink port carries `id`: as a trunk tag, the trunk's native VLAN, or its access VLAN. */
+function vlanAllowed(vlan: BridgePortVlan | undefined, id: number): boolean {
+  if (vlan?.mode === 'access') return vlan.tag === id;
+  if (vlan?.mode !== 'trunk') return false;
+  if (vlan['enable-native'] && vlan.tag === id) return true;
+  return (vlan['trunk-tags'] || []).some((t) => {
+    const r = t['id-range'];
+    return t.id === id || (!!r && r.min !== undefined && r.max !== undefined && id >= r.min && id <= r.max);
+  });
+}
+
+/**
+ * The trunk kubernetes-nmstate adds to every Linux bridge port that has no
+ * VLAN setting of its own (all VLANs 2-4094). It says nothing about what the
+ * user meant the port to carry.
+ */
+export function isNmstateDefaultTrunk(vlan: BridgePortVlan | undefined): boolean {
+  const tags = vlan?.['trunk-tags'] || [];
+  const range = tags[0]?.['id-range'];
+  return (
+    vlan?.mode === 'trunk' && !vlan['enable-native'] && tags.length === 1 &&
+    tags[0].id === undefined && range?.min === 2 && range?.max === 4094
+  );
+}
+
+/**
+ * Nodes where a VLAN ID on this Linux bridge would not work as meant.
+ *
+ * `doubleTagged`: an uplink port is itself a VLAN interface (for example
+ * `enp2s0.300`, from "Tag VLAN before bridge") with no VLAN setting of its own
+ * or only nmstate's default trunk. The interface adds its own tag, so frames
+ * tagged with the VLAN ID leave the node double-tagged: the VLAN ID should
+ * normally be left empty for that bridge. These nodes are not listed again
+ * below.
+ *
+ * `nodes`: none of the bridge's uplink ports (NICs, bonds, VLAN interfaces;
+ * not pod veths) carries the VLAN as an NMState trunk tag, a trunk's native
+ * VLAN or an access port's VLAN. `filtering` is the subset where an uplink
+ * port has an NMState VLAN setting, so the bridge filters VLANs and the VLAN
+ * must be allowed there; on the others the bridge ignores the CNI `vlan`, so
+ * pods and VMs land untagged on its native network.
+ *
+ * Nodes without the bridge or without an uplink port are skipped. The bridge
+ * may be set up outside NMState, so this is for a warning only.
+ */
+export function nodesWithoutVlanTrunk(
+  nnsList: NodeNetworkStateKind[],
+  bridgeName: string,
+  vlanId: number,
+): { nodes: string[]; filtering: string[]; doubleTagged: string[] } {
+  const nodes: string[] = [];
+  const filtering: string[] = [];
+  const doubleTagged: string[] = [];
+  for (const nns of nnsList) {
+    const interfaces = nns.status?.currentState?.interfaces || [];
+    const bridge = interfaces.find((i) => i.name === bridgeName && (i.type || '').toLowerCase() === 'linux-bridge');
+    if (!bridge) continue;
+    const typeOf = (p: { name?: string } | string) =>
+      (interfaces.find((i) => i.name === portName(p))?.type || '').toLowerCase();
+    const uplinks = (bridge.bridge?.port || []).filter((p) => UPLINK_TYPES.has(typeOf(p)));
+    const vlanOf = (p: (typeof uplinks)[number]) => (typeof p === 'string' ? undefined : p.vlan);
+    const plainVlanUplink = uplinks.some(
+      (p) => typeOf(p) === 'vlan' && (!vlanOf(p)?.mode || isNmstateDefaultTrunk(vlanOf(p))),
+    );
+    if (plainVlanUplink) {
+      doubleTagged.push(nns.metadata.name);
+    } else if (uplinks.length > 0 && !uplinks.some((p) => vlanAllowed(vlanOf(p), vlanId))) {
+      nodes.push(nns.metadata.name);
+      if (uplinks.some((p) => vlanOf(p)?.mode)) filtering.push(nns.metadata.name);
+    }
+  }
+  return { nodes: nodes.sort(), filtering: filtering.sort(), doubleTagged: doubleTagged.sort() };
+}
+
+/**
+ * VLAN ID typed in the form: undefined when empty (no VLAN, untagged), NaN
+ * when it is not a plain whole number, including a leading zero such as
+ * `0100` (shown as invalid).
+ */
+export function parseVlanId(text: string): number | undefined {
+  const s = text.trim();
+  if (!s) return undefined;
+  return /^[1-9]\d*$/.test(s) ? Number(s) : NaN;
+}
+
+/**
+ * How the uplink MTU compares with jumbo frames (any MTU above 1500):
+ * 'full' at 9000 or more, 'partial' above 1500 but below 9000 (jumbo frames
+ * up to the uplink MTU), 'none' at 1500 or less, 'unknown' when not reported.
+ */
+export function jumboSupport(limit: number | undefined): 'unknown' | 'full' | 'partial' | 'none' {
+  if (!limit) return 'unknown';
+  if (limit >= MTU_JUMBO) return 'full';
+  return limit > MTU_DEFAULT ? 'partial' : 'none';
+}
+
+/** 802.1Q VLAN IDs usable on a port (0 and 4095 are reserved). */
+export function isValidVlanId(id: number | undefined): boolean {
+  return Number.isInteger(id) && (id as number) >= 1 && (id as number) <= 4094;
+}
+
 /**
  * Build a NetworkAttachmentDefinition for a Linux bridge VLAN.
  */
@@ -350,6 +466,12 @@ export function buildLinuxBridgeNad(opts: {
   macspoofchk: boolean;
   /** MTU of the pod/VM interfaces. Without it they get 1500. */
   mtu?: number;
+  /**
+   * VLAN tag for the pod/VM ports (CNI `vlan`). Without it they carry the
+   * bridge's untagged traffic, which is right for a bridge that is already
+   * on one VLAN (its uplink is a VLAN interface).
+   */
+  vlanId?: number;
   cniVersion?: string;
 }): NetworkAttachmentDefinitionKind {
   const cniVersion = opts.cniVersion || '0.3.1';
@@ -360,6 +482,7 @@ export function buildLinuxBridgeNad(opts: {
     bridge: opts.bridgeName,
     macspoofchk: opts.macspoofchk,
     ...(opts.mtu && opts.mtu > 0 ? { mtu: opts.mtu } : {}),
+    ...(opts.vlanId ? { vlan: opts.vlanId } : {}),
   });
 
   return {
@@ -371,9 +494,7 @@ export function buildLinuxBridgeNad(opts: {
       annotations: {
         'k8s.v1.cni.cncf.io/resourceName': `bridge.network.kubevirt.io/${opts.bridgeName}`,
       },
-      labels: {
-        'app.kubernetes.io/managed-by': MANAGED_BY_LABEL,
-      },
+      labels: { ...OWNED_LABELS },
     },
     spec: {
       config,
@@ -437,9 +558,7 @@ export function buildOvnCudn(opts: {
     kind: 'ClusterUserDefinedNetwork',
     metadata: {
       name: opts.name,
-      labels: {
-        'app.kubernetes.io/managed-by': MANAGED_BY_LABEL,
-      },
+      labels: { ...OWNED_LABELS },
     },
     spec: {
       namespaceSelector: opts.namespaceSelector,
@@ -454,11 +573,11 @@ export function buildOvnCudn(opts: {
 /**
  * Parse NAD CNI config JSON to extract bridge name.
  */
-function parseCniConfig(config: string | undefined): { bridge?: string; type?: string } {
+function parseCniConfig(config: string | undefined): { bridge?: string; type?: string; vlan?: number } {
   if (!config) return {};
   try {
     const parsed = JSON.parse(config);
-    return { bridge: parsed.bridge, type: parsed.type };
+    return { bridge: parsed.bridge, type: parsed.type, vlan: typeof parsed.vlan === 'number' ? parsed.vlan : undefined };
   } catch {
     return {};
   }
@@ -500,6 +619,7 @@ export function listVlanInventory(
       namespace: nad.metadata.namespace,
       type: 'nad',
       bridgeName: cni.bridge,
+      vlanId: cni.vlan,
     });
   }
 
@@ -553,6 +673,16 @@ export function isForbiddenError(err: unknown): boolean {
   return msg.includes('forbidden') || msg.includes('cannot list resource');
 }
 
+/** Names of the watches whose error is a 403 (the user may not list them). */
+export function forbiddenWatches(errors: Record<string, unknown>): string[] {
+  return Object.entries(errors)
+    .filter(([, err]) => Boolean(err) && isForbiddenError(err))
+    .map(([name]) => name);
+}
+
+const NAME_MAX = 63;
+const DNS1123_LABEL = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+
 export function suggestNetworkName(
   networkType: VlanNetworkType,
   bridgeOrLocalnet: string,
@@ -563,5 +693,34 @@ export function suggestNetworkName(
   const base = bridgeOrLocalnet
     ? `${vlanPart}-${bridgeOrLocalnet.replace(/[^a-z0-9-]/gi, '-')}-${suffix}`
     : `${vlanPart}-${suffix}`;
-  return base.toLowerCase().replace(/--+/g, '-').replace(/^-|-$/g, '').slice(0, 253) || 'vlan-network';
+  return (
+    base.toLowerCase().replace(/--+/g, '-').replace(/^-+/, '').slice(0, NAME_MAX).replace(/-+$/, '') ||
+    'vlan-network'
+  );
+}
+
+/** Error text key when a typed namespace name is not a DNS-1123 label, else undefined. */
+export function namespaceProblem(name: string): { key: string } | undefined {
+  if (!name) return { key: 'Enter a namespace.' };
+  if (name.length > NAME_MAX || !DNS1123_LABEL.test(name)) {
+    return {
+      key: 'A namespace name has at most 63 lower-case letters, digits and hyphens, starting and ending with a letter or digit.',
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Error text key when name can't be used for a NAD or CUDN, else undefined.
+ * Both must be DNS-1123 labels: OVN-Kubernetes also creates a NAD with the
+ * CUDN's name in each selected namespace.
+ */
+export function networkNameProblem(name: string): { key: string } | undefined {
+  if (!name) return { key: 'Enter a network name.' };
+  if (name.length > NAME_MAX || !DNS1123_LABEL.test(name)) {
+    return {
+      key: 'Use at most 63 lower-case letters, digits and hyphens, starting and ending with a letter or digit.',
+    };
+  }
+  return undefined;
 }

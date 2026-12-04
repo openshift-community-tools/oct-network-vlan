@@ -1,6 +1,6 @@
 {
   "name": "oct-network-vlan",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Community project. Network VLAN Console plugin. Not officially supported by Red Hat.",
   "private": true,
   "license": "Apache-2.0",
@@ -42,7 +42,7 @@
   },
   "consolePlugin": {
     "name": "oct-network-vlan",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "displayName": "Network VLAN",
     "description": "Community project. Create VLAN networks (NADs and CUDNs) from discovered bridges and OVN localnets. Not officially supported by Red Hat.",
     "exposedModules": {

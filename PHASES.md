@@ -1,6 +1,6 @@
 # oct-network-vlan — Implementation Phases
 
-- [x] Phase 1: Scaffold (package.json, webpack, Containerfile, nginx, console-extensions, deploy/, .cursor/rules, AGENTS.md, README)
+- [x] Phase 1: Scaffold (package.json, webpack, Containerfile, nginx, console-extensions, deploy/, AGENTS.md, README)
 - [x] Phase 2: K8s models (NAD, CUDN, NNS, NNCP, Namespace models)
 - [x] Phase 3: Bridge/localnet discovery (list bridges from NNS, list OVN bridge-mappings from NNCPs)
 - [x] Phase 4: VLAN form UI (network type toggle, bridge selector, VLAN ID, namespace, name, advanced options)

@@ -101,7 +101,7 @@ No PatternFly CSS imports. CSS prefix `netvlan-`.
 
 ## No environment-specific hardcoding
 
-Never bake in lab networks, StorageClasses, hostnames, or similar. Bridges, localnets, and VLAN IDs come from the user's form and live cluster state. See `.cursor/rules/oct-no-env-hardcoding.mdc`.
+Never bake in lab networks, StorageClasses, hostnames, or similar. Bridges, localnets, and VLAN IDs come from the user's form and live cluster state. See the guide's rule ([8.6](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#86-no-environment-hardcoding)).
 
 ## Releasing
 
